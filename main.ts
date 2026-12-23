@@ -30,6 +30,13 @@ const MAX_SLIPPAGE_BPS = 100;
 const MIN_TRADES = 8; // guardrail
 const PROBE_FROM_SEQ = 60; // last rebalance of a 72-bar window: guarantee the count here
 const PROBE_BPS = 60n; // 0.6% probes: the guardrail counts trades, not size
+const BPS_DEN = 10000n; // basis-point denominator for target weights
+const DUST_MULT = 200n; // skip top-ups under equity/200 = 0.5% of equity
+const OVERWEIGHT_DEN = 20n; // trim only past equity/20 = 5% of equity overweight
+const UNRANKED_RANK = 99; // fallback rank: never inside KEEP_RANK, so never kept
+
+/** A symbol with a known trailing return, ready to rank for a rebalance. */
+type RankedSymbol = { symbol: string; ret: number };
 
 /** Latest close per symbol as of every batch, by seq (null before its first bar). */
 const history = new Map<string, (number | null)[]>();
@@ -52,7 +59,7 @@ function topUp(state: BarsState, target: Map<string, bigint>, cash: bigint): Ord
   const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
   for (const [symbol, bps] of target) {
     if (cash <= 0n) break;
-    const want = (bps * state.equity) / 10000n;
+    const want = (bps * state.equity) / BPS_DEN;
     const held = state.positions.get(symbol);
     const have = held ? state.value(symbol, held.qty) : 0n;
     let need = want - have;
@@ -60,7 +67,7 @@ function topUp(state: BarsState, target: Map<string, bigint>, cash: bigint): Ord
     if (need > room) need = room;
     if (need > cash) need = cash;
     // Skip dust top-ups (<0.5% of equity): the fee would eat the benefit.
-    if (need < minNotional || need * 200n < state.equity) continue;
+    if (need < minNotional || need * DUST_MULT < state.equity) continue;
     orders.push({ side: 'buy', symbol, notional_quote_units: need, max_slippage_bps: MAX_SLIPPAGE_BPS });
     cash -= need;
   }
@@ -100,9 +107,9 @@ await runBars({
     }
 
     // Rank by trailing return; universe order breaks ties (stable sort).
-    const ranked = state.hello.symbols
+    const ranked: RankedSymbol[] = state.hello.symbols
       .map(({ symbol }) => ({ symbol, ret: trailingReturn(symbol, batch.seq) }))
-      .filter((x): x is { symbol: string; ret: number } => x.ret !== null)
+      .filter((x): x is RankedSymbol => x.ret !== null)
       .sort((a, b) => b.ret - a.ret);
     const rankOf = new Map(ranked.map((x, i) => [x.symbol, i]));
 
@@ -111,7 +118,7 @@ await runBars({
       if (target.size >= MAX_HOLD) break;
       const held = state.positions.has(x.symbol) && !stopped.has(x.symbol);
       const enters = x.ret > ENTRY_MIN_RETURN;
-      const keeps = held && x.ret > 0 && (rankOf.get(x.symbol) ?? 99) < KEEP_RANK;
+      const keeps = held && x.ret > 0 && (rankOf.get(x.symbol) ?? UNRANKED_RANK) < KEEP_RANK;
       if (enters || keeps) target.set(x.symbol, TARGET_BPS);
     }
 
@@ -137,9 +144,9 @@ await runBars({
         orders.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
         sold = true;
       } else {
-        const want = (bps * state.equity) / 10000n;
+        const want = (bps * state.equity) / BPS_DEN;
         const have = state.value(symbol, held.qty);
-        if (have > want + state.equity / 20n) {
+        if (have > want + state.equity / OVERWEIGHT_DEN) {
           // More than 5% of equity overweight: sell the excess fraction.
           const excessQty = (held.qty * (have - want)) / have;
           if (excessQty > 0n) {
